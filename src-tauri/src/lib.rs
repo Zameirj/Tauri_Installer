@@ -138,6 +138,7 @@ pub fn run() {
             update::install_update,
             products::download_products,
             products::extract_products,
+            products::install_products,
             products::pending_apps
         ])
         // The window starts hidden (tauri.conf.json) and is shown once the page has loaded, so the

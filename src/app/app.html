@@ -218,7 +218,7 @@
           Select none
         </button>
         @if (screen() === 'install') {
-          <button mat-flat-button class="cta" type="button" [disabled]="selectedCount() === 0" (click)="install()">
+          <button mat-flat-button class="cta" type="button" [disabled]="selectedCount() === 0 || installing()" (click)="install()">
             <mat-icon class="glyph">install_desktop</mat-icon>
             Install ({{ selectedCount() }})
           </button>
@@ -310,6 +310,20 @@
                       </span>
                     </span>
                   </mat-checkbox>
+                  @if (installState(product.productId); as state) {
+                    <div class="install-status {{ state.status }}" role="status">
+                      @if (state.status === 'installing') {
+                        <mat-progress-bar mode="indeterminate"></mat-progress-bar>
+                        <span>Installing…</span>
+                      } @else if (state.status === 'installed') {
+                        <mat-icon>check_circle</mat-icon>
+                        <span>Installed</span>
+                      } @else {
+                        <mat-icon>error</mat-icon>
+                        <span>Failed: {{ state.message }}</span>
+                      }
+                    </div>
+                  }
                   @if (product.type === 'tmpl') {
                     <div class="tags">
                       @for (tag of licenceTags(product); track tag) {
