@@ -20,6 +20,7 @@
         "fullscreen": false,
         "minWidth": 900,
         "minHeight": 640,
+        "visible": false,
         "backgroundColor": "#0a1640"
       }
     ],

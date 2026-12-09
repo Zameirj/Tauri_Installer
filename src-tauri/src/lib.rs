@@ -4,6 +4,11 @@ mod update;
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use tauri::webview::PageLoadEvent;
+use tauri::Manager;
+
+/// The window is shown anyway after this long if the page never reports it has loaded.
+const SHOW_WINDOW_FALLBACK: Duration = Duration::from_secs(5);
 
 const ORG_PRODUCTS_URL: &str =
     "https://api.prod.casewareafrica.com/api/organisations/orgProducts/byDownloadCode/";
@@ -135,8 +140,27 @@ pub fn run() {
             products::extract_products,
             products::pending_apps
         ])
+        // The window starts hidden (tauri.conf.json) and is shown once the page has loaded, so the
+        // first thing on screen is the loading screen in index.html, not an empty window while
+        // WebView2 starts up.
+        .on_page_load(|webview, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                let window = webview.window();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        })
         .setup(|app| {
             applog::write(&format!("Caseware Installer {} started", app.package_info().version));
+            if let Some(window) = app.get_webview_window("main") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(SHOW_WINDOW_FALLBACK);
+                    if !window.is_visible().unwrap_or(true) {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                });
+            }
             let user_domain = std::env::var("USERDOMAIN").unwrap_or_else(|_| "unknown".into());
             applog::write(&format!("User domain: {user_domain}"));
             update::cleanup_old();

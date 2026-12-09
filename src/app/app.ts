@@ -100,6 +100,22 @@ const EMAIL_PATTERN = /^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/i;
 /** Smallest scale fitToWindow() draws the app at; below it the registration area scrolls instead. */
 const MIN_FIT = 0.6;
 
+/** Art the first screen draws, loaded before the start-up loading screen fades out. */
+const BOOT_IMAGES = [
+  '/backgrounds/app-background.webp',
+  '/backgrounds/hero-banner.webp',
+  '/backgrounds/notifications-banner.webp',
+  '/logos/caseware-white.png',
+  '/logos/caseware-navy.png',
+  '/logos/adaptit-navy.png',
+];
+
+/** Shortest time the start-up loading screen stays up once the app has rendered, so it never just flashes. */
+const BOOT_MIN_SHOW = 600;
+
+/** Longest the start-up loading screen waits for the app to be ready before fading out anyway. */
+const BOOT_MAX_WAIT = 4000;
+
 @Component({
   selector: 'app-root',
   imports: [
@@ -278,17 +294,20 @@ export class App {
 
   constructor() {
     // Products already downloaded in an earlier session stay locked and pending for install.
-    this.loadDownloaded().catch((e) => console.warn('Could not read myapps.json', e));
-    getVersion()
+    const downloaded = this.loadDownloaded().catch((e) => console.warn('Could not read myapps.json', e));
+    const updateCheck = getVersion()
       .then((version) => {
         this.appVersion.set(version);
-        void this.checkForUpdate();
+        return this.checkForUpdate();
       })
       .catch(() => this.appVersion.set(''));
 
     // Fit the app to the window (see fitToWindow): after the first render, on resize, once fonts
     // have loaded, on every screen change, and when messages change the form's height.
-    afterNextRender(() => this.fitToWindow());
+    afterNextRender(() => {
+      this.fitToWindow();
+      void this.hideBootScreen([downloaded, updateCheck]);
+    });
     const onResize = () => this.scheduleFit();
     window.addEventListener('resize', onResize);
     inject(DestroyRef).onDestroy(() => window.removeEventListener('resize', onResize));
@@ -299,6 +318,39 @@ export class App {
       this.scheduleFit();
     });
     this.form.events.pipe(takeUntilDestroyed()).subscribe(() => this.scheduleFit());
+  }
+
+  /**
+   * Fades out the start-up loading screen (#boot in index.html) once the app is ready: the given
+   * start-up work has finished, the fonts and the first screen's art have loaded, and it has been
+   * up for BOOT_MIN_SHOW since the app rendered. It never waits longer than BOOT_MAX_WAIT, so a slow or offline update
+   * check can't hold the app back.
+   */
+  private async hideBootScreen(work: Promise<unknown>[]): Promise<void> {
+    const boot = document.getElementById('boot');
+    if (!boot) return;
+    // The window is shown about now (on page load, see lib.rs), so time the minimum from here.
+    const start = performance.now();
+
+    const images = BOOT_IMAGES.map((src) => {
+      const image = new Image();
+      image.src = src;
+      return image.decode();
+    });
+    await Promise.race([
+      Promise.allSettled([...work, document.fonts.ready, ...images]),
+      new Promise((resolve) => setTimeout(resolve, BOOT_MAX_WAIT)),
+    ]);
+    const left = BOOT_MIN_SHOW - (performance.now() - start);
+    if (left > 0) await new Promise((resolve) => setTimeout(resolve, left));
+
+    // Lay out with the loaded fonts and let that paint under the screen before it fades.
+    this.fitToWindow();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    boot.classList.add('boot-leave');
+    const remove = () => boot.remove();
+    boot.addEventListener('transitionend', remove, { once: true });
+    setTimeout(remove, 600); // no transition under prefers-reduced-motion
   }
 
   private scheduleFit(): void {
