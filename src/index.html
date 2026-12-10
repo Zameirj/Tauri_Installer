@@ -6,8 +6,143 @@
     <base href="/" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" type="image/x-icon" href="favicon.ico" />
+    <!--
+      Loading screen, shown from the first paint until App is ready and fades it out (see
+      App.hideBootScreen). Inline and self-contained (no Angular, Material or bundled
+      fonts) so it appears at once. The navy matches the hero and the window's backgroundColor
+      in tauri.conf.json, so start-up goes navy -> loading screen -> app with no white flash.
+    -->
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: #0a1640;
+      }
+
+      .boot {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 28px;
+        background:
+          radial-gradient(60% 55% at 78% 18%, rgb(240 48 93 / 28%), transparent 70%),
+          radial-gradient(55% 60% at 12% 92%, rgb(106 23 208 / 38%), transparent 70%),
+          linear-gradient(180deg, #0a1640, #120c4a);
+        color: #fff;
+        font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+      }
+
+      .boot img {
+        width: 260px;
+        height: auto;
+      }
+
+      /*
+       * Coral spinner: a conic gradient that fades in to a bright head, cut to a 4px ring by a
+       * mask, over a faint track. The ::after dot gives the head a rounded cap.
+       */
+      .boot-spinner {
+        position: relative;
+        width: 46px;
+        height: 46px;
+        border-radius: 50%;
+        background:
+          conic-gradient(from 0deg, transparent 0 18%, rgb(194 28 107 / 60%) 45%, #f0305d 78%, #ff5a4f),
+          rgb(255 255 255 / 14%);
+        -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 4px));
+        mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 4px));
+        animation: boot-spin 0.9s linear infinite;
+      }
+
+      .boot-spinner::after {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: calc(50% - 2px);
+        width: 4px;
+        height: 4px;
+        border-radius: 50%;
+        background: #ff5a4f;
+      }
+
+      @keyframes boot-spin {
+        to {
+          transform: rotate(1turn);
+        }
+      }
+
+      .boot p {
+        margin: 0;
+        color: rgb(255 255 255 / 78%);
+        font-size: 15px;
+        letter-spacing: 0.01em;
+      }
+
+      /*
+       * The start-up screen sits outside <app-root>, above the app (and the update blocker), so
+       * Angular doesn't remove it on its first render. App fades it out (adds .boot-leave) once
+       * the first screen is laid out, its fonts and art have loaded and the update check is done,
+       * then removes it.
+       */
+      #boot {
+        z-index: 1100;
+      }
+
+      #boot.boot-leave {
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 420ms cubic-bezier(0.4, 0, 0.6, 1);
+      }
+
+      /*
+       * The same screen reused by the app while Next checks the download code (app.html, shown
+       * only once the wait passes 200ms so a quick reply doesn't flash it). It fades in, and
+       * fades out once the products screen is ready (Angular's animate.leave adds .boot-leave).
+       * Transitions, not keyframes, so a fade-out that interrupts the fade-in starts from where
+       * it is. The update blocker (z-index 1000) stays above it.
+       */
+      .boot-overlay {
+        z-index: 900;
+        transition: opacity 380ms cubic-bezier(0.4, 0, 0.2, 1);
+      }
+
+      @starting-style {
+        .boot-overlay {
+          opacity: 0;
+        }
+      }
+
+      .boot-overlay.boot-leave {
+        opacity: 0;
+        transition: opacity 440ms cubic-bezier(0.4, 0, 0.6, 1);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .boot-spinner {
+          animation: boot-pulse 1.6s ease-in-out infinite alternate;
+        }
+
+        @keyframes boot-pulse {
+          from {
+            opacity: 0.35;
+          }
+          to {
+            opacity: 1;
+          }
+        }
+      }
+    </style>
   </head>
   <body>
     <app-root></app-root>
+    <div id="boot" class="boot" role="status" aria-live="polite">
+      <img src="logos/caseware-white.png" alt="Caseware" />
+      <div class="boot-spinner" aria-hidden="true"></div>
+      <p>Loading Caseware Installer...</p>
+    </div>
   </body>
 </html>
