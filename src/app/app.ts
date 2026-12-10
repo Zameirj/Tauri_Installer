@@ -25,6 +25,7 @@ import {
   ApiService,
   DownloadItem,
   DownloadProgress,
+  InstallProgress,
   OrgProduct,
   UpdateInfo,
   UpdateProgress,
@@ -225,6 +226,12 @@ export class App {
     return p?.total ? Math.round((p.downloaded * 100) / p.total) : null;
   });
   readonly extracting = signal(false);
+  /** True while the silent installs run (step 3). */
+  readonly installing = signal(false);
+  /** Latest install status per product id, shown on its row while and after the install runs. */
+  readonly installProgress = signal<Map<string, { status: InstallProgress['status']; message: string | null }>>(
+    new Map(),
+  );
 
   /** Products downloaded and waiting for install, from myapps.json. Their rows on the products screen are locked. */
   readonly downloadedIds = signal<ReadonlySet<string>>(new Set());
@@ -590,12 +597,37 @@ export class App {
     this.toastTimer = setTimeout(() => this.toasts.set([]), ms);
   }
 
-  /** Step 3 install action. The install logic is not defined yet. */
-  install(): void {
-    const n = this.selectedCount();
-    this.notify("Install isn't built yet", {
-      detail: `${n} ${n === 1 ? 'product' : 'products'} selected.`,
+  /** Step 3 install action: runs the silent install of each selected product, in list order. */
+  async install(): Promise<void> {
+    if (this.installing()) return;
+    const items: DownloadItem[] = this.groups()
+      .flatMap((group) => group.products)
+      .filter((p) => this.selected().has(p.productId))
+      .map((p) => ({ productId: p.productId, name: p.name, version: p.version }));
+    if (items.length === 0) return;
+
+    this.installing.set(true);
+    this.installProgress.set(new Map());
+    const unlisten = await this.api.onInstallProgress((p) => {
+      const next = new Map(this.installProgress());
+      next.set(p.productId, { status: p.status, message: p.message });
+      this.installProgress.set(next);
     });
+    try {
+      await this.api.installProducts(items);
+      const n = items.length;
+      this.notify(`${n} ${n === 1 ? 'product' : 'products'} installed`, { kind: 'success', duration: 6000 });
+    } catch (e) {
+      this.notify('Install failed', { detail: String(e), duration: 8000 });
+    } finally {
+      unlisten();
+      this.installing.set(false);
+    }
+  }
+
+  /** Install status for one row, or null when the product is not being installed. */
+  installState(productId: string) {
+    return this.installProgress().get(productId) ?? null;
   }
 
   /** Friendly badge text for the API's product `type`; unknown values are shown as-is. */

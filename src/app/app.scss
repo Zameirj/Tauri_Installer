@@ -868,6 +868,39 @@ form {
   line-height: 18px;
 }
 
+// Per-row install status, shown under the product while its silent install runs and after.
+.install-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 16px 8px 56px;
+  font-size: 13px;
+  color: #3b2a6b;
+
+  mat-progress-bar {
+    flex: 1 1 auto;
+    max-width: 260px;
+  }
+
+  mat-icon {
+    font-size: 18px;
+    width: 18px;
+    height: 18px;
+  }
+
+  &.installed mat-icon {
+    color: #1e8e3e;
+  }
+
+  &.failed {
+    color: #b3261e;
+  }
+
+  &.failed mat-icon {
+    color: #b3261e;
+  }
+}
+
 .tags {
   display: flex;
   flex: 0 1 auto;

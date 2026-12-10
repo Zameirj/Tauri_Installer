@@ -143,6 +143,128 @@ pub async fn extract_products(app: AppHandle, items: Vec<DownloadItem>) -> Resul
     Ok(extracted)
 }
 
+/// The package.json in each product folder. Its "install" object says how to install the product.
+#[derive(Deserialize)]
+struct PackageJson {
+    install: InstallSpec,
+}
+
+#[derive(Deserialize)]
+struct InstallSpec {
+    exe: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+/// Runs the product's install.exe with its install.args and waits for it to finish. The exe must be
+/// a file name inside the product folder, so a package cannot point at a program elsewhere.
+fn run_silent_install(dir: &Path) -> Result<(), String> {
+    let path = dir.join("package.json");
+    let text = fs::read_to_string(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let package: PackageJson =
+        serde_json::from_str(&text).map_err(|e| format!("{} has no valid install section: {e}", path.display()))?;
+
+    let name = package.install.exe.as_str();
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return Err(format!("install.exe must be a file name in the product folder, not '{name}'"));
+    }
+    let exe = dir.join(name);
+    if !exe.is_file() {
+        return Err(format!("Could not find {}", exe.display()));
+    }
+
+    // Always elevated: the products install for all users, which needs administrator rights, and
+    // not every installer declares that in its manifest (the Data Store tool fails with 1925 without it).
+    let code = run_elevated(&exe, &package.install.args, dir)?;
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("The installer finished with exit code {code}"))
+    }
+}
+
+/// Single-quoted PowerShell string literal.
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Starts the installer with the "runas" verb (UAC prompt) and waits for it. Returns its exit code.
+#[cfg(windows)]
+fn run_elevated(exe: &Path, args: &[String], dir: &Path) -> Result<i32, String> {
+    // Start-Process joins the list with spaces and does not add quotes, so an argument with spaces
+    // (e.g. "/V /qb REBOOT=...") is wrapped in double quotes here to reach the installer as one token.
+    let arg_list = args
+        .iter()
+        .map(|a| if a.contains(' ') && !a.starts_with('"') { ps_quote(&format!("\"{a}\"")) } else { ps_quote(a) })
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "$p = Start-Process -FilePath {} -ArgumentList @({}) -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        ps_quote(&exe.display().to_string()),
+        arg_list,
+        ps_quote(&dir.display().to_string()),
+    );
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let status = command
+        .status()
+        .map_err(|e| format!("Could not start PowerShell to run {}: {e}", exe.display()))?;
+    status.code().ok_or_else(|| format!("{} did not finish", exe.display()))
+}
+
+#[cfg(not(windows))]
+fn run_elevated(exe: &Path, _args: &[String], _dir: &Path) -> Result<i32, String> {
+    Err(format!("{} needs administrator rights", exe.display()))
+}
+
+/// Progress of one product's install, sent to the UI as "install-progress".
+/// status: "installing" when it starts, then "installed" or "failed".
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct InstallProgress {
+    product_id: String,
+    index: usize,
+    count: usize,
+    status: &'static str,
+    message: Option<String>,
+}
+
+/// Runs the silent install for each selected product, in order. Stops at the first failure.
+#[tauri::command]
+pub async fn install_products(app: AppHandle, items: Vec<DownloadItem>) -> Result<(), String> {
+    let folder = target_folder(&app)?;
+    let count = items.len();
+
+    for (index, item) in items.iter().enumerate() {
+        let emit = |status: &'static str, message: Option<String>| {
+            let _ = app.emit(
+                "install-progress",
+                InstallProgress { product_id: item.product_id.clone(), index, count, status, message },
+            );
+        };
+        let dir = folder.join(folder_name(item));
+        applog::write(&format!("Install started: {}", dir.display()));
+        emit("installing", None);
+
+        let run_dir = dir.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || run_silent_install(&run_dir))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        if let Err(e) = result {
+            applog::write(&format!("Install failed: {} - {e}", item.name));
+            emit("failed", Some(e.clone()));
+            return Err(format!("{}: {e}", item.name));
+        }
+        applog::write(&format!("Installed {}", item.name));
+        emit("installed", None);
+    }
+    applog::write("Install finished");
+    Ok(())
+}
+
 fn target_folder(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().download_dir().map_err(|e| format!("No Downloads folder: {e}"))?;
     let folder = dir.join("Caseware Installer");
@@ -303,6 +425,23 @@ mod tests {
             sfx_password("s2j9syz1-cxhpknjr-k24q1adx-o26uu300"),
             "e0458f46eed76c5b6071d8f08c8b8e30854806cf"
         );
+    }
+
+    /// Runs a real silent install of one product from the Downloads folder. Opt-in and product-agnostic:
+    /// set PRODUCT_FOLDER to the product's folder name under "Caseware Installer", then run
+    /// `cargo test real_silent_install -- --ignored --nocapture`.
+    /// Example (PowerShell): $env:PRODUCT_FOLDER = "Caseware Connector"
+    #[test]
+    #[ignore]
+    fn real_silent_install_of_a_product() {
+        let product = std::env::var("PRODUCT_FOLDER")
+            .expect("set PRODUCT_FOLDER to the product's folder name, e.g. Caseware Connector");
+        let dir = downloads_folder().join("Caseware Installer").join(&product);
+        run_silent_install(&dir).expect("silent install failed");
+    }
+
+    fn downloads_folder() -> PathBuf {
+        PathBuf::from(std::env::var("USERPROFILE").expect("USERPROFILE is not set")).join("Downloads")
     }
 
     #[test]

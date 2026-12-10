@@ -45,6 +45,15 @@ export interface DownloadProgress {
   total: number | null;
 }
 
+export interface InstallProgress {
+  productId: string;
+  /** Zero-based position of this product in the selection. */
+  index: number;
+  count: number;
+  status: 'installing' | 'installed' | 'failed';
+  message: string | null;
+}
+
 export interface OrgLicence {
   tagName: string | null;
   organisations: OrgOrganisation[];
@@ -88,6 +97,15 @@ export class ApiService {
   /** Extracts each downloaded archive into its product folder and deletes the archive. Resolves with the folders. */
   extractProducts(items: DownloadItem[]): Promise<string[]> {
     return invoke<string[]>('extract_products', { items });
+  }
+
+  /** Runs each product's silent install (install.exe + install.args from its package.json), in order. */
+  installProducts(items: DownloadItem[]): Promise<void> {
+    return invoke<void>('install_products', { items });
+  }
+
+  onInstallProgress(handler: (p: InstallProgress) => void): Promise<UnlistenFn> {
+    return listen<InstallProgress>('install-progress', (e) => handler(e.payload));
   }
 
   onDownloadProgress(handler: (p: DownloadProgress) => void): Promise<UnlistenFn> {
