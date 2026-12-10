@@ -188,7 +188,8 @@ fn ps_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// Starts the installer with the "runas" verb (UAC prompt) and waits for it. Returns its exit code.
+/// Starts the installer with the "runas" verb and waits for it. Returns its exit code. Built apps
+/// already run elevated (see build.rs), so there is no UAC prompt; dev builds prompt for each install.
 #[cfg(windows)]
 fn run_elevated(exe: &Path, args: &[String], dir: &Path) -> Result<i32, String> {
     // Start-Process joins the list with spaces and does not add quotes, so an argument with spaces
