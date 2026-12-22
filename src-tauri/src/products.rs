@@ -146,6 +146,9 @@ pub async fn extract_products(app: AppHandle, items: Vec<DownloadItem>) -> Resul
 /// The package.json in each product folder. Its "install" object says how to install the product.
 #[derive(Deserialize)]
 struct PackageJson {
+    /// Replaces %VERSION% in install.args.
+    #[serde(default)]
+    version: String,
     install: InstallSpec,
 }
 
@@ -156,26 +159,174 @@ struct InstallSpec {
     args: Vec<String>,
 }
 
-/// Runs the product's install.exe with its install.args and waits for it to finish. The exe must be
-/// a file name inside the product folder, so a package cannot point at a program elsewhere.
+/// What a package's install section asks to start.
+#[derive(Debug, PartialEq)]
+enum Launch {
+    /// An installer exe in the product folder, run with the package's args.
+    Program { exe: PathBuf, args: Vec<String> },
+    /// A file in the product folder opened through its Windows file type, e.g. a template .cwp
+    /// that the Caseware Packager installs. Packages write this as `"exe": "cmd.exe"` with
+    /// `"args": ["/C", "<file>"]`.
+    Document(PathBuf),
+}
+
+/// A file name in the product folder that exists. Only a bare name is accepted, so a package cannot
+/// point at a file elsewhere.
+fn file_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return Err(format!("The install must name a file in the product folder, not '{name}'"));
+    }
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Err(format!("Could not find {}", path.display()));
+    }
+    Ok(path)
+}
+
+/// Works out what to start from the package's install section. %VERSION% in the args becomes the
+/// package version. cmd.exe is the one program outside the folder that a package may name, and
+/// only as "/C <file in the folder>": that opens the file and runs nothing else.
+fn plan_install(dir: &Path, package: &PackageJson) -> Result<Launch, String> {
+    let args: Vec<String> =
+        package.install.args.iter().map(|a| a.replace("%VERSION%", &package.version)).collect();
+    let name = package.install.exe.as_str();
+
+    if name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd") {
+        let file = match args.as_slice() {
+            [flag, file] if flag.eq_ignore_ascii_case("/C") => file.trim_matches('"'),
+            _ => return Err(format!("A cmd.exe install must be \"/C\" and a file name, not {args:?}")),
+        };
+        return file_in(dir, file).map(Launch::Document);
+    }
+    Ok(Launch::Program { exe: file_in(dir, name)?, args })
+}
+
+/// System cmd.exe, never one from PATH or the product folder.
+fn system_cmd() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(root).join("System32").join("cmd.exe")
+}
+
+/// cmd.exe arguments that open `doc` through its file type, wait for the program that opens it,
+/// and exit with that program's exit code. A plain `cmd /C <file>` neither waits nor copes with
+/// spaces in the name, so `start /wait` is used, and `!errorlevel!` (delayed expansion) carries
+/// the exit code out. Characters cmd would expand inside quotes are refused.
+fn open_document_args(doc: &Path, dir: &Path) -> Result<Vec<String>, String> {
+    let (doc, dir) = (doc.display().to_string(), dir.display().to_string());
+    if let Some(bad) = [&doc, &dir].into_iter().find(|p| p.contains(['"', '%', '!'])) {
+        return Err(format!("Cannot open a file whose path contains \", % or !: {bad}"));
+    }
+    Ok(vec![
+        "/D".into(),
+        "/V:ON".into(),
+        "/C".into(),
+        format!("\"start \"\" /D \"{dir}\" /wait \"{doc}\" & exit !errorlevel!\""),
+    ])
+}
+
+fn is_template_package(doc: &Path) -> bool {
+    doc.extension().is_some_and(|e| e.eq_ignore_ascii_case("cwp"))
+}
+
+/// Answers the Packager needs that template packages leave out of silentcwp._. For any setting
+/// that silentcwp.ini does not give, the Packager shows that page of its wizard, so these are added
+/// when missing. A value the package sets is always kept.
+const SILENT_DEFAULTS: &[(&str, &str, &str)] = &[
+    ("Global", "silent", "1"),
+    // Asked when an older version of the template is installed: it is uninstalled, and the uninstall
+    // is confirmed, so only the new version stays.
+    ("FolderPage", "autoUninstall", "\"yes\""),
+    ("FolderPage", "autoUninstallConfirm", "\"ok\""),
+    // Asked when the template's folders or files already exist, e.g. on a reinstall.
+    ("ExtractPage", "folderOverwrite", "\"merge\""),
+    ("ExtractPage", "clientFileFolderOverwrite", "\"replace\""),
+    ("ExtractPage", "fileOverwrite", "\"replace\""),
+    ("ConfirmPage", "showOn", "\"never\""),
+];
+
+/// The name of an INI section header line, e.g. "FolderPage" for "[FolderPage]".
+fn ini_section(line: &str) -> Option<&str> {
+    line.trim().strip_prefix('[')?.strip_suffix(']').map(str::trim)
+}
+
+/// The package's silent answers with every `SILENT_DEFAULTS` entry the package does not set added
+/// to its section (or to a new section at the end).
+fn complete_silent_answers(text: &str) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for (section, key, value) in SILENT_DEFAULTS {
+        let entry = format!("{key} = {value}");
+        let Some(start) = lines.iter().position(|l| ini_section(l).is_some_and(|s| s.eq_ignore_ascii_case(section)))
+        else {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.extend([format!("[{section}]"), entry]);
+            continue;
+        };
+        let end = lines[start + 1..].iter().position(|l| ini_section(l).is_some()).map_or(lines.len(), |i| start + 1 + i);
+        let is_set = lines[start + 1..end]
+            .iter()
+            .any(|l| l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key)));
+        if !is_set {
+            // After the section's last entry, before the blank lines that separate it from the next.
+            let at = (start + 1..end).rev().find(|&i| !lines[i].trim().is_empty()).map_or(start + 1, |i| i + 1);
+            lines.insert(at, entry);
+        }
+    }
+    lines.join(newline) + newline
+}
+
+/// The Caseware Packager installs a template without its wizard only when it finds silentcwp.ini
+/// (EULA answer, install codes, folders) next to the .cwp, and only for the pages that file answers.
+/// Template packages ship their answers as silentcwp._; they are written to silentcwp.ini with the
+/// answers they leave out added (see `SILENT_DEFAULTS`). Without any answers the Packager would show
+/// its wizard, so the install stops instead.
+fn prepare_silent_template(dir: &Path) -> Result<(), String> {
+    let answers = dir.join("silentcwp._");
+    let ini = dir.join("silentcwp.ini");
+    let source = if answers.is_file() {
+        answers
+    } else if ini.is_file() {
+        ini.clone()
+    } else {
+        return Err(format!(
+            "{} has no silentcwp._ or silentcwp.ini, so the template cannot install silently",
+            dir.display()
+        ));
+    };
+    let bytes = fs::read(&source).map_err(|e| format!("Could not read {}: {e}", source.display()))?;
+    let completed: Vec<u8> = if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        bytes // UTF-16: kept as the package wrote it
+    } else {
+        // Each byte maps to one char and back, so the package's own text is kept byte for byte
+        // whatever its code page; only ASCII lines are added.
+        let text: String = bytes.iter().map(|&b| b as char).collect();
+        complete_silent_answers(&text).chars().map(|c| c as u8).collect()
+    };
+    fs::write(&ini, completed).map_err(|e| format!("Could not write {}: {e}", ini.display()))
+}
+
+/// Runs the product's install as its package.json describes (see `plan_install`) and waits for it
+/// to finish.
 fn run_silent_install(dir: &Path) -> Result<(), String> {
     let path = dir.join("package.json");
     let text = fs::read_to_string(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let package: PackageJson =
         serde_json::from_str(&text).map_err(|e| format!("{} has no valid install section: {e}", path.display()))?;
 
-    let name = package.install.exe.as_str();
-    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
-        return Err(format!("install.exe must be a file name in the product folder, not '{name}'"));
-    }
-    let exe = dir.join(name);
-    if !exe.is_file() {
-        return Err(format!("Could not find {}", exe.display()));
-    }
-
     // Always elevated: the products install for all users, which needs administrator rights, and
     // not every installer declares that in its manifest (the Data Store tool fails with 1925 without it).
-    let code = run_elevated(&exe, &package.install.args, dir)?;
+    let code = match plan_install(dir, &package)? {
+        Launch::Program { exe, args } => run_elevated(&exe, &args, dir, false)?,
+        Launch::Document(doc) => {
+            if is_template_package(&doc) {
+                prepare_silent_template(dir)?;
+            }
+            // Hidden: the window is only cmd waiting for the program it opened.
+            run_elevated(&system_cmd(), &open_document_args(&doc, dir)?, dir, true)?
+        }
+    };
     if code == 0 {
         Ok(())
     } else {
@@ -190,8 +341,10 @@ fn ps_quote(value: &str) -> String {
 
 /// Starts the installer with the "runas" verb and waits for it. Returns its exit code. Built apps
 /// already run elevated (see build.rs), so there is no UAC prompt; dev builds prompt for each install.
+/// `hidden` starts it without a window. Only for a helper such as cmd: an installer's own window
+/// could be hidden with it.
 #[cfg(windows)]
-fn run_elevated(exe: &Path, args: &[String], dir: &Path) -> Result<i32, String> {
+fn run_elevated(exe: &Path, args: &[String], dir: &Path, hidden: bool) -> Result<i32, String> {
     // Start-Process joins the list with spaces and does not add quotes, so an argument with spaces
     // (e.g. "/V /qb REBOOT=...") is wrapped in double quotes here to reach the installer as one token.
     let arg_list = args
@@ -200,10 +353,11 @@ fn run_elevated(exe: &Path, args: &[String], dir: &Path) -> Result<i32, String> 
         .collect::<Vec<_>>()
         .join(",");
     let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList @({}) -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        "$p = Start-Process -FilePath {} -ArgumentList @({}) -WorkingDirectory {}{} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
         ps_quote(&exe.display().to_string()),
         arg_list,
         ps_quote(&dir.display().to_string()),
+        if hidden { " -WindowStyle Hidden" } else { "" },
     );
     let mut command = Command::new("powershell.exe");
     command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
@@ -216,7 +370,7 @@ fn run_elevated(exe: &Path, args: &[String], dir: &Path) -> Result<i32, String> 
 }
 
 #[cfg(not(windows))]
-fn run_elevated(exe: &Path, _args: &[String], _dir: &Path) -> Result<i32, String> {
+fn run_elevated(exe: &Path, _args: &[String], _dir: &Path, _hidden: bool) -> Result<i32, String> {
     Err(format!("{} needs administrator rights", exe.display()))
 }
 
@@ -443,6 +597,95 @@ mod tests {
 
     fn downloads_folder() -> PathBuf {
         PathBuf::from(std::env::var("USERPROFILE").expect("USERPROFILE is not set")).join("Downloads")
+    }
+
+    fn package(json: &str) -> PackageJson {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn product_dir(test: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("plan-install-{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for file in files {
+            fs::write(dir.join(file), b"").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_cmd_install_opens_the_versioned_file_in_the_folder() {
+        let dir = product_dir("cmd", &["IFRS 2026_1 [Probe]he.cwp"]);
+        let launch = plan_install(
+            &dir,
+            &package(r#"{"version":"2026_1 [Probe]he","install":{"exe":"cmd.exe","args":["/C","IFRS %VERSION%.cwp"]}}"#),
+        )
+        .unwrap();
+        assert_eq!(launch, Launch::Document(dir.join("IFRS 2026_1 [Probe]he.cwp")));
+    }
+
+    #[test]
+    fn a_cmd_install_must_be_slash_c_and_one_file_in_the_folder() {
+        let dir = product_dir("cmd-bad", &["a.cwp"]);
+        for args in [r#"["/K","a.cwp"]"#, r#"["/C","a.cwp","&","del","x"]"#, r#"["/C","..\\a.cwp"]"#, r#"["/C","b.cwp"]"#] {
+            let json = format!(r#"{{"install":{{"exe":"cmd.exe","args":{args}}}}}"#);
+            assert!(plan_install(&dir, &package(&json)).is_err(), "accepted {args}");
+        }
+    }
+
+    #[test]
+    fn a_program_install_runs_the_exe_in_the_folder_with_the_version_filled_in() {
+        let dir = product_dir("exe", &["setup.exe"]);
+        let launch = plan_install(
+            &dir,
+            &package(r#"{"version":"1.2","install":{"exe":"setup.exe","args":["/S","V=%VERSION%"]}}"#),
+        )
+        .unwrap();
+        assert_eq!(launch, Launch::Program { exe: dir.join("setup.exe"), args: vec!["/S".into(), "V=1.2".into()] });
+        assert!(plan_install(&dir, &package(r#"{"install":{"exe":"other.exe"}}"#)).is_err());
+        assert!(plan_install(&dir, &package(r#"{"install":{"exe":"C:\\Windows\\notepad.exe"}}"#)).is_err());
+    }
+
+    #[test]
+    fn a_template_gets_its_silent_answers_as_silentcwp_ini() {
+        let dir = product_dir("silent", &["a.cwp"]);
+        fs::write(dir.join("silentcwp._"), "[EULAPage]\nacceptEULA = \"yes\"\n").unwrap();
+        prepare_silent_template(&dir).unwrap();
+        let ini = fs::read_to_string(dir.join("silentcwp.ini")).unwrap();
+        assert!(ini.starts_with("[EULAPage]\nacceptEULA = \"yes\"\n"), "{ini}");
+        assert!(ini.contains("[FolderPage]\nautoUninstall = \"yes\"\nautoUninstallConfirm = \"ok\"\n"), "{ini}");
+
+        let bare = product_dir("silent-missing", &["a.cwp"]);
+        assert!(prepare_silent_template(&bare).is_err(), "would show the Packager wizard");
+        assert!(is_template_package(Path::new("IFRS 1.CWP")) && !is_template_package(Path::new("a.msi")));
+    }
+
+    #[test]
+    fn silent_answers_get_the_missing_pages_and_keep_the_packages_own() {
+        let package = "[FolderPage]\r\nskipUseDefault = 1\r\nautoUninstall = \"yes\"\r\n\r\n\
+                       [ExtractPage]\r\nshowErrors = 0\r\n\r\n[ConfirmPage]\r\nshowOn = \"error\"\r\n";
+        assert_eq!(
+            complete_silent_answers(package),
+            "[FolderPage]\r\nskipUseDefault = 1\r\nautoUninstall = \"yes\"\r\nautoUninstallConfirm = \"ok\"\r\n\r\n\
+             [ExtractPage]\r\nshowErrors = 0\r\nfolderOverwrite = \"merge\"\r\n\
+             clientFileFolderOverwrite = \"replace\"\r\nfileOverwrite = \"replace\"\r\n\r\n\
+             [ConfirmPage]\r\nshowOn = \"error\"\r\n\r\n[Global]\r\nsilent = 1\r\n"
+        );
+    }
+
+    #[test]
+    fn opening_a_document_waits_for_it_and_returns_its_exit_code() {
+        let dir = Path::new(r"C:\Downloads\IFRS & More");
+        assert_eq!(
+            open_document_args(&dir.join("IFRS 1 [P].cwp"), dir).unwrap(),
+            vec![
+                "/D",
+                "/V:ON",
+                "/C",
+                r#""start "" /D "C:\Downloads\IFRS & More" /wait "C:\Downloads\IFRS & More\IFRS 1 [P].cwp" & exit !errorlevel!""#,
+            ]
+        );
+        assert!(open_document_args(Path::new(r"C:\x\100%.cwp"), Path::new(r"C:\x")).is_err());
     }
 
     #[test]
